@@ -3,6 +3,8 @@ using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using System.Net.Http;
+using Ical.Net;
+using Ical.Net.CalendarComponents;
 using NewSync.App.Models;
 
 namespace NewSync.App.Services;
@@ -64,9 +66,8 @@ public sealed class CalendarSyncService
                 var rawPath = Path.Combine(AppPaths.LocalDataDir, $"raw_{i}.ical");
                 await File.WriteAllTextAsync(rawPath, ical, ct);
 
-                var parsed = ParseIcal(ical, calendar.Name);
-                var filtered = FilterByDaysOut(parsed, calendar.DaysOut);
-                allEvents.AddRange(filtered);
+                var parsed = ParseIcal(ical, calendar.Name, calendar.DaysOut);
+                allEvents.AddRange(parsed);
             }
             catch (Exception ex)
             {
@@ -112,141 +113,77 @@ public sealed class CalendarSyncService
         return sb.ToString();
     }
 
-    private static List<TickerEvent> FilterByDaysOut(List<TickerEvent> events, int daysOut)
-    {
-        var today = DateTime.Now.Date;
-        var max = today.AddDays(daysOut);
-
-        return events
-            .Where(e => e.StartLocal.Date >= today && e.StartLocal.Date <= max)
-            .ToList();
-    }
-
-    private static List<TickerEvent> ParseIcal(string content, string calendarName)
+    private static List<TickerEvent> ParseIcal(string content, string calendarName, int daysOut)
     {
         var results = new List<TickerEvent>();
-        var lines = UnfoldLines(content);
+        var today = DateTime.Now.Date;
+        var max = today.AddDays(Math.Max(daysOut, 0));
 
-        EventBuilder? current = null;
-        foreach (var line in lines)
+        var calendar = Calendar.Load(content);
+        var fromDate = DateTime.SpecifyKind(today, DateTimeKind.Unspecified);
+        var from = new Ical.Net.DataTypes.CalDateTime(fromDate);
+
+        foreach (var source in calendar.Events)
         {
-            if (line.Equals("BEGIN:VEVENT", StringComparison.OrdinalIgnoreCase))
+            var guard = 0;
+            foreach (var occurrence in source.GetOccurrences(from, null))
             {
-                current = new EventBuilder();
-                continue;
-            }
-
-            if (line.Equals("END:VEVENT", StringComparison.OrdinalIgnoreCase))
-            {
-                if (current is not null && current.IsValid())
+                guard++;
+                if (guard > 10000)
                 {
-                    if (string.IsNullOrWhiteSpace(current.Status) ||
-                        current.Status.Equals("CONFIRMED", StringComparison.OrdinalIgnoreCase))
-                    {
-                        results.Add(new TickerEvent
-                        {
-                            CalendarName = calendarName,
-                            StartLocal = current.Start!.Value,
-                            EndLocal = current.End ?? current.Start.Value,
-                            Summary = string.IsNullOrWhiteSpace(current.Summary) ? "(No Title)" : current.Summary,
-                            Description = current.Description ?? string.Empty
-                        });
-                    }
+                    break;
                 }
 
-                current = null;
-                continue;
-            }
+                var startLocal = ToLocalDateTime(occurrence.Period.StartTime);
+                if (startLocal.Date > max)
+                {
+                    break;
+                }
 
-            if (current is null)
-            {
-                continue;
-            }
+                if (!string.IsNullOrWhiteSpace(source.Status) &&
+                    !source.Status.Equals("CONFIRMED", StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
 
-            var idx = line.IndexOf(':');
-            if (idx <= 0)
-            {
-                continue;
-            }
+                if (startLocal.Date < today)
+                {
+                    continue;
+                }
 
-            var rawKey = line[..idx];
-            var value = line[(idx + 1)..].Trim();
-            var key = rawKey.Split(';', 2)[0].Trim().ToUpperInvariant();
+                var endLocal = occurrence.Period.EndTime is null
+                    ? startLocal
+                    : ToLocalDateTime(occurrence.Period.EndTime);
 
-            switch (key)
-            {
-                case "DTSTART":
-                    current.Start = ParseDate(value);
-                    break;
-                case "DTEND":
-                    current.End = ParseDate(value);
-                    break;
-                case "SUMMARY":
-                    current.Summary = value;
-                    break;
-                case "DESCRIPTION":
-                    current.Description = StripHtml(UnescapeIcal(value));
-                    break;
-                case "STATUS":
-                    current.Status = value;
-                    break;
+                results.Add(new TickerEvent
+                {
+                    CalendarName = calendarName,
+                    StartLocal = startLocal,
+                    EndLocal = endLocal,
+                    Summary = string.IsNullOrWhiteSpace(source.Summary) ? "(No Title)" : source.Summary,
+                    Description = StripHtml(UnescapeIcal(source.Description ?? string.Empty))
+                });
             }
         }
 
         return results;
     }
 
-    private static List<string> UnfoldLines(string content)
+    private static DateTime ToLocalDateTime(Ical.Net.DataTypes.CalDateTime value)
     {
-        var raw = content.Replace("\r", string.Empty).Split('\n');
-        var output = new List<string>();
-
-        foreach (var line in raw)
+        if (value.IsUtc)
         {
-            if (line.StartsWith(" ") || line.StartsWith("\t"))
-            {
-                if (output.Count > 0)
-                {
-                    output[^1] += line.TrimStart();
-                }
-            }
-            else
-            {
-                output.Add(line);
-            }
+            return DateTime.SpecifyKind(value.AsUtc, DateTimeKind.Utc).ToLocalTime();
         }
 
-        return output;
-    }
-
-    private static DateTime? ParseDate(string value)
-    {
-        if (string.IsNullOrWhiteSpace(value))
+        try
         {
-            return null;
+            return value.ToTimeZone(TimeZoneInfo.Local.Id).Value;
         }
-
-        if (DateTime.TryParseExact(
-            value,
-            ["yyyyMMdd'T'HHmmss'Z'", "yyyyMMdd'T'HHmm'Z'"],
-            null,
-            System.Globalization.DateTimeStyles.AssumeUniversal | System.Globalization.DateTimeStyles.AdjustToUniversal,
-            out var utc))
+        catch
         {
-            return utc.ToLocalTime();
+            return value.Value;
         }
-
-        if (DateTime.TryParseExact(
-            value,
-            ["yyyyMMdd'T'HHmmss", "yyyyMMdd'T'HHmm", "yyyyMMdd"],
-            null,
-            System.Globalization.DateTimeStyles.AssumeLocal,
-            out var local))
-        {
-            return local;
-        }
-
-        return null;
     }
 
     // Unescape iCal backslash sequences before HTML processing.
@@ -287,14 +224,4 @@ public sealed class CalendarSyncService
         return text.Trim();
     }
 
-    private sealed class EventBuilder
-    {
-        public DateTime? Start { get; set; }
-        public DateTime? End { get; set; }
-        public string? Summary { get; set; }
-        public string? Description { get; set; }
-        public string? Status { get; set; }
-
-        public bool IsValid() => Start.HasValue;
     }
-}

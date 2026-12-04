@@ -16,9 +16,10 @@ public partial class MainWindow : Window
     private const double FixedWindowHeight = 290.0;
 
     // Seconds to hold content at the end (scrolled or not) before advancing.
-    private const double PostDisplayPauseSec = 5.0;
+    private const double PostDisplayPauseSec = 7.0;
+    private const double NoScrollExtraPausePerLineSec = 4.6;
 
-    // Pixels per second for continuous upward scroll.
+    // Fallback pixels per second and timer interval for continuous upward scroll.
     private const double ScrollPixelsPerSecond = 30.0;
     private const int ScrollTickMilliseconds = 16;
 
@@ -179,43 +180,67 @@ public partial class MainWindow : Window
 
         if (overflow > 2)
         {
-            StartScrollAnimation(overflow);
+            var visibleContentHeight = Math.Min(contentHeight, viewportHeight);
+            var preScrollPauseSeconds = CalculateNoScrollPauseSeconds(visibleContentHeight);
+
+            var estimatedLineHeight = Math.Max(1.0, _displaySettings.FontSize * 1.25);
+            var hiddenLineCount = Math.Max(0.0, overflow / estimatedLineHeight);
+            var scrollDurationSeconds = Math.Max(1.0, hiddenLineCount * NoScrollExtraPausePerLineSec);
+
+            StartScrollAnimation(overflow, preScrollPauseSeconds, scrollDurationSeconds);
         }
         else
         {
-            ScheduleNextEvent();
+            var pauseSeconds = CalculateNoScrollPauseSeconds(contentHeight);
+            ScheduleNextEvent(pauseSeconds);
         }
     }
 
-    private void StartScrollAnimation(double totalScroll)
+    private void StartScrollAnimation(double totalScroll, double preScrollPauseSeconds, double scrollDurationSeconds)
     {
         _scrollTimer?.Stop();
         ScrollViewport.ScrollToVerticalOffset(0);
         _scrollTarget = totalScroll;
 
-        _scrollTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(ScrollTickMilliseconds) };
-        _scrollTimer.Tick += (_, _) =>
+        _pauseTimer?.Stop();
+        _pauseTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(preScrollPauseSeconds) };
+        _pauseTimer.Tick += (_, _) =>
         {
-            var current = ScrollViewport.VerticalOffset;
-            var step = ScrollPixelsPerSecond * (ScrollTickMilliseconds / 1000.0);
-            var next = Math.Min(_scrollTarget, current + step);
+            _pauseTimer?.Stop();
+            _pauseTimer = null;
 
-            ScrollViewport.ScrollToVerticalOffset(next);
-
-            if (next >= _scrollTarget - 0.5)
+            var effectiveScrollDurationSeconds = Math.Max(0.1, scrollDurationSeconds);
+            var pixelsPerSecond = Math.Max(1.0, _scrollTarget / effectiveScrollDurationSeconds);
+            if (double.IsNaN(pixelsPerSecond) || double.IsInfinity(pixelsPerSecond))
             {
-                _scrollTimer?.Stop();
-                _scrollTimer = null;
-                ScheduleNextEvent();
+                pixelsPerSecond = ScrollPixelsPerSecond;
             }
+
+            _scrollTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(ScrollTickMilliseconds) };
+            _scrollTimer.Tick += (_, _) =>
+            {
+                var current = ScrollViewport.VerticalOffset;
+                var step = pixelsPerSecond * (ScrollTickMilliseconds / 1000.0);
+                var next = Math.Min(_scrollTarget, current + step);
+
+                ScrollViewport.ScrollToVerticalOffset(next);
+
+                if (next >= _scrollTarget - 0.5)
+                {
+                    _scrollTimer?.Stop();
+                    _scrollTimer = null;
+                    ScheduleNextEvent(PostDisplayPauseSec);
+                }
+            };
+            _scrollTimer.Start();
         };
-        _scrollTimer.Start();
+        _pauseTimer.Start();
     }
 
-    private void ScheduleNextEvent()
+    private void ScheduleNextEvent(double pauseSeconds = PostDisplayPauseSec)
     {
         _pauseTimer?.Stop();
-        _pauseTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(PostDisplayPauseSec) };
+        _pauseTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(pauseSeconds) };
         _pauseTimer.Tick += (_, _) =>
         {
             _pauseTimer?.Stop();
@@ -223,6 +248,20 @@ public partial class MainWindow : Window
             ShowNextEvent();
         };
         _pauseTimer.Start();
+    }
+
+    private double CalculateNoScrollPauseSeconds(double contentHeight)
+    {
+        if (contentHeight <= 0)
+        {
+            return PostDisplayPauseSec;
+        }
+
+        var estimatedLineHeight = Math.Max(1.0, _displaySettings.FontSize * 1.25);
+        var estimatedLines = Math.Max(1.0, contentHeight / estimatedLineHeight);
+        var extraLines = Math.Max(0.0, estimatedLines - 1.0);
+
+        return PostDisplayPauseSec + (extraLines * NoScrollExtraPausePerLineSec);
     }
 
     private void AddDescriptionContent(string description)
